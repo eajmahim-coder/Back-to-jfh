@@ -1661,6 +1661,112 @@
       return fallback;
     }
 
+    // ---------- ONE PHONE = ONE ACCOUNT (DEVICE FINGERPRINT LOCK) ----------
+    // লক্ষ্য: password জানা থাকলেও, বা cache/storage ক্লিয়ার করে নতুন Firebase Anonymous UID
+    // বানিয়ে ফেললেও, একই ফোন/ব্রাউজার থেকে দ্বিতীয় অ্যাকাউন্ট ব্যবহার করা যেন না যায়।
+    // যেহেতু ব্রাউজার/WebView থেকে আসল হার্ডওয়্যার আইডি (IMEI ইত্যাদি) পড়া সম্ভব না, তাই
+    // ডিভাইসের কিছু স্থিতিশীল বৈশিষ্ট্য (স্ক্রিন সাইজ, GPU, CPU কোর সংখ্যা, টাইমজোন, ভাষা,
+    // user-agent) মিলিয়ে একটা "ফিঙ্গারপ্রিন্ট" বানানো হয়। এটা storage ক্লিয়ার করলেও প্রায়
+    // একই থাকে (কারণ এগুলো storage-এ সেভ করা কোনো ডেটা না, ডিভাইস/ব্রাউজারের নিজস্ব বৈশিষ্ট্য)।
+    // ⚠️ এটা ১০০% অভেদ্য না — যেমন ভিন্ন ব্রাউজার (Chrome vs Telegram in-app) আলাদা ফিঙ্গারপ্রিন্ট
+    // দিতে পারে, বা GPU/সেটিংস পরিবর্তনে সামান্য বদলাতে পারে — কিন্তু সাধারণ ইউজারদের একই ফোনে
+    // একাধিক অ্যাকাউন্ট বানানো (রেফার ফ্রড) ঠেকানোর জন্য যথেষ্ট শক্ত একটা বাধা তৈরি করে।
+    function getWebGLRenderer() {
+      try {
+        const canvas = document.createElement('canvas');
+        const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+        if (!gl) return 'no-webgl';
+        const dbgInfo = gl.getExtension('WEBGL_debug_renderer_info');
+        if (!dbgInfo) return 'no-dbginfo';
+        return gl.getParameter(dbgInfo.UNMASKED_RENDERER_WEBGL) + '|' + gl.getParameter(dbgInfo.UNMASKED_VENDOR_WEBGL);
+      } catch (e) {
+        return 'webgl-error';
+      }
+    }
+
+    // সহজ, সিঙ্ক্রোনাস স্ট্রিং হ্যাশ (FNV-1a) — crypto.subtle সব Telegram WebView-তে না-ও কাজ
+    // করতে পারে, তাই dependency-free রাখা হলো।
+    function fnv1aHash(str) {
+      let hash = 0x811c9dc5;
+      for (let i = 0; i < str.length; i++) {
+        hash ^= str.charCodeAt(i);
+        hash = (hash * 0x01000193) >>> 0;
+      }
+      return hash.toString(16);
+    }
+
+    function getDeviceFingerprint() {
+      try {
+        const parts = [
+          navigator.userAgent || '',
+          navigator.language || '',
+          navigator.platform || '',
+          String(navigator.hardwareConcurrency || ''),
+          String(navigator.deviceMemory || ''),
+          String(screen.width) + 'x' + String(screen.height),
+          String(screen.colorDepth || ''),
+          String(Intl.DateTimeFormat().resolvedOptions().timeZone || ''),
+          String(new Date().getTimezoneOffset()),
+          getWebGLRenderer()
+        ];
+        return 'fp_' + fnv1aHash(parts.join('##'));
+      } catch (e) {
+        return null; // ফিঙ্গারপ্রিন্ট বানানো সম্ভব না হলে চেক স্কিপ হবে (অ্যাপ ভেঙে যাবে না)
+      }
+    }
+
+    // ফায়ারবেসে mahimDeviceFingerprints/{fingerprint} নোডে চেক করে —
+    // - নোড না থাকলে: এই ডিভাইসের প্রথম অ্যাকাউন্ট হিসেবে ক্লেইম করে নেয়, অ্যাপ চলতে দেয়
+    // - নোড থাকলে এবং একই userId হলে: ঠিক আছে, চলতে দেয়
+    // - নোড থাকলে এবং ভিন্ন userId হলে: ব্যান স্ক্রিন দেখায়, অ্যাপ আটকে দেয়
+    // রিটার্ন করে একটা Promise<boolean> — true মানে ব্লকড/ব্যানড
+    function checkOneAccountPerDevice(uid) {
+      return new Promise(function (resolve) {
+        const fp = getDeviceFingerprint();
+        const db = fb();
+        if (!fp || !db || !uid) {
+          resolve(false); // ফায়ারবেস/ফিঙ্গারপ্রিন্ট না থাকলে চেক স্কিপ (fail-open, অ্যাপ ভাঙবে না)
+          return;
+        }
+        const ref = db.ref('mahimDeviceFingerprints/' + fp);
+        ref.once('value').then(function (snap) {
+          const existing = snap.val();
+          if (!existing) {
+            ref.set({ userId: uid, firstSeen: new Date().toISOString() }).catch(function (err) {
+              console.warn('Device fingerprint claim ব্যর্থ (rules চেক করুন)', err);
+            });
+            resolve(false);
+          } else if (existing.userId === uid) {
+            resolve(false);
+          } else {
+            resolve(true); // অন্য একাউন্ট আগে থেকেই এই ডিভাইস ব্যবহার করছে
+          }
+        }).catch(function (err) {
+          console.warn('Device fingerprint চেক ব্যর্থ (নেটওয়ার্ক/rules)', err);
+          resolve(false); // চেক ব্যর্থ হলে ইউজারকে আটকানো হবে না (fail-open)
+        });
+      });
+    }
+
+    function showBannedScreen() {
+      const authScreen = document.getElementById('authScreen');
+      if (authScreen) authScreen.classList.remove('hidden-auth');
+      const wrapper = document.getElementById('appMainWrapper');
+      if (wrapper) wrapper.style.display = 'none';
+      let banEl = document.getElementById('mahimBannedOverlay');
+      if (!banEl) {
+        banEl = document.createElement('div');
+        banEl.id = 'mahimBannedOverlay';
+        banEl.style.cssText = 'position:fixed;inset:0;background:#0b0b0f;color:#fff;z-index:99999;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;font-family:inherit;';
+        banEl.innerHTML =
+          '<i class="fa-solid fa-ban" style="font-size:2.6rem;color:#ff4d4f;margin-bottom:16px;"></i>' +
+          '<div style="font-size:1.1rem;font-weight:600;margin-bottom:10px;">এই ফোনে ইতিমধ্যে একটি অ্যাকাউন্ট ব্যবহৃত হচ্ছে</div>' +
+          '<div style="font-size:0.9rem;color:#ccc;max-width:340px;">একই ফোন/ডিভাইস থেকে একাধিক অ্যাকাউন্ট খোলা বা ব্যবহার করার অনুমতি নেই। পাসওয়ার্ড সঠিক থাকলেও এই ডিভাইস থেকে অন্য কোনো অ্যাকাউন্টে ঢোকা যাবে না।</div>';
+        document.body.appendChild(banEl);
+      }
+      banEl.style.display = 'flex';
+    }
+
     // ইমেইলের প্রথম অংশ থেকে @username তৈরি করে (প্রোফাইল কার্ডে দেখানোর জন্য)
     function usernameFromEmail(email) {
       const local = (email || '').split('@')[0] || 'user';
@@ -2762,8 +2868,20 @@
     // থাকা অবস্থায় ভুল/ফলব্যাক id দিয়ে ইউজার তৈরি হয়ে যেতে পারে। আগে এখানে কোনো wait ছাড়াই
     // সরাসরি bootApp() কল হতো, যেটা একটা লুকানো bug ছিল।
     if (window.mahimAuthReady && typeof window.mahimAuthReady.then === 'function') {
-      window.mahimAuthReady.then(function () {
-        bootApp();
+      window.mahimAuthReady.then(function (authUser) {
+        const uid = (authUser && authUser.uid) || (window.getFirebaseUid && window.getFirebaseUid());
+        // এডমিন UID-কে এই চেক থেকে বাদ রাখা হয়, যাতে এডমিন নিজের ফোন থেকেই টেস্ট/ম্যানেজ করতে পারে
+        if (uid && uid !== 'iNEQIeSeAuPA4cdgr2iL1wW0sH83') {
+          checkOneAccountPerDevice(uid).then(function (banned) {
+            if (banned) {
+              showBannedScreen();
+            } else {
+              bootApp();
+            }
+          });
+        } else {
+          bootApp();
+        }
       });
     } else {
       bootApp();
